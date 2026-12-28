@@ -34,6 +34,11 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y cmake
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --release
+        env:
+          # macOS runners ship OpenSSL 4, which the cpp-httplib bundled with
+          # llama.cpp does not compile against. engraph does not use it, and
+          # earlier macOS releases were built without OpenSSL too.
+          CMAKE_DISABLE_FIND_PACKAGE_OpenSSL: ${{ runner.os == 'macOS' && 'TRUE' || 'FALSE' }}
       - name: Archive binary
         run: |
           cd target/release
