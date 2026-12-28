@@ -12,6 +12,10 @@ jobs:
       matrix:
         os: [macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      # macOS runners ship OpenSSL 4, which the cpp-httplib bundled with
+      # llama.cpp does not compile against. Same setting as in release.yml.
+      CMAKE_DISABLE_FIND_PACKAGE_OpenSSL: ${{ startsWith(matrix.os, 'macos') && 'TRUE' || 'FALSE' }}
     steps:
       - uses: actions/checkout@v4
       - name: Install CMake (Ubuntu)
