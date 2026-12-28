@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.7.3 — Security release (2026-12-28)
+
+**Update if you use `engraph serve`.** All earlier versions that have the affected tools are vulnerable.
+
+### Security
+- **Files outside the vault could be read, overwritten, or deleted.** A prompt-injected agent, or any caller with a write key, could pass an absolute path or `..` to `reindex_file` and then use `read`, `rewrite`, `delete`, and other tools on that file. `create`, `move_note`, `unarchive`, and `migrate_apply` could also write outside the vault. Every note path is now checked in one place (`confine.rs`). Reported by [Mickey Moore](https://github.com/mickeywmoore).
+- **Existing databases are cleaned up.** Entries that point outside the vault are removed from the index the next time you run `engraph serve` or `engraph index`. The files themselves are not touched.
+- **`reindex_file` is refused in `--read-only` mode.**
+
+### Changed
+- Tools accept only paths relative to the vault that end in `.md`. Absolute paths are refused, even when they point inside the vault.
+- Symlinks that lead outside the vault are no longer followed. Notes that are such symlinks leave the index, and notes can't be created in or moved to folders that are such symlinks. Symlinks within the vault still work.
+
+### Fixed
+- An empty folder in `create` or `move_note` now means the vault root. It used to mean the root of the filesystem.
+- `migrate_undo` restores notes from the vault root under their original path (`note.md`, not `./note.md`).
+
 ## v1.6.1 — Patch Release (2026-04-21)
 
 ### Fixed
