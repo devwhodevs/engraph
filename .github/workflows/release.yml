@@ -3,6 +3,14 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # Manual run: build an existing tag again and add the archives its release
+  # is missing. Archives the release already has are kept.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build, for example v1.7.3"
+        required: true
+        type: string
 
 jobs:
   build:
@@ -10,7 +18,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             archive: engraph-macos-arm64.tar.gz
           - os: ubuntu-latest
             archive: engraph-linux-x86_64.tar.gz
@@ -19,6 +27,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
       - name: Install CMake (Ubuntu)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y cmake
@@ -31,7 +41,9 @@ jobs:
           cd ../..
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
           files: ${{ matrix.archive }}
+          overwrite_files: ${{ github.event_name == 'push' }}
 
   update-homebrew:
     needs: build
@@ -39,7 +51,14 @@ jobs:
     steps:
       - name: Get tag version
         id: tag
-        run: echo "version=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+        env:
+          VERSION: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if ! printf '%s' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "Not a release tag: $VERSION" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Compute source tarball SHA256
         id: sha
@@ -85,5 +104,9 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add Formula/engraph.rb
+          if git diff --cached --quiet; then
+            echo "Formula is already at ${{ steps.tag.outputs.version }}"
+            exit 0
+          fi
           git commit -m "Update engraph to ${{ steps.tag.outputs.version }}"
           git push
