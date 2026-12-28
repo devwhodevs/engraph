@@ -10,6 +10,7 @@ use tracing::info;
 
 use crate::chunker::{chunk_markdown, split_oversized_chunks};
 use crate::config::Config;
+use crate::confine;
 use crate::docid::generate_docid;
 use crate::graph::extract_wikilink_targets;
 use crate::llm::EmbedModel;
@@ -91,6 +92,15 @@ pub fn walk_vault(
         });
 
         if excluded {
+            continue;
+        }
+
+        // The walker does not descend into symlinked directories, but a symlinked file
+        // can still lead outside the vault.
+        if entry.path_is_symlink()
+            && let Err(e) = confine::resolve_note(path, &rel_str)
+        {
+            tracing::warn!(path = %rel_str, error = %format!("{e:#}"), "skipping symlink");
             continue;
         }
 
@@ -322,6 +332,9 @@ pub fn build_people_edges(
 ///
 /// This is the self-contained per-file indexing unit. If the file already exists
 /// in the store, old entries (vec, FTS, file record) are cleaned up first.
+///
+/// `rel_path` must be a note inside the vault. This is the last check before a path is
+/// stored, so callers that read `content` themselves must resolve the path first.
 pub fn index_file(
     rel_path: &str,
     content: &str,
@@ -333,6 +346,8 @@ pub fn index_file(
 ) -> Result<IndexFileResult> {
     let max_tokens = 512;
     let overlap_tokens = 50;
+
+    let full_path = confine::stored_note_path(vault_path, rel_path)?;
 
     // 1. Parse frontmatter for tags and created_by
     let parsed = chunk_markdown(content);
@@ -371,7 +386,7 @@ pub fn index_file(
     }
 
     // 3. Compute mtime
-    let mtime = std::fs::metadata(vault_path.join(rel_path))
+    let mtime = std::fs::metadata(full_path)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())

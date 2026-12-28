@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use ignore::WalkBuilder;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
 use crate::chunker::{chunk_markdown, split_oversized_chunks};
+use crate::confine;
 use crate::docid::generate_docid;
 use crate::indexer::build_edges_for_file;
 use crate::links;
@@ -448,6 +449,24 @@ fn precompute_chunks(content: &str, embedder: &mut impl EmbedModel) -> Result<Ve
     Ok(results)
 }
 
+/// Write a temp file next to its final note.
+///
+/// Drops a leftover from an earlier crash first, then creates the file exclusively, so
+/// a symlink planted under the temp name is never written through.
+pub(crate) fn write_temp(temp_path: &Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    match std::fs::remove_file(temp_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(temp_path)?
+        .write_all(content.as_bytes())
+}
+
 /// Write content to a temp file and atomically rename to final path.
 /// Returns error if final_path already exists and `allow_overwrite` is false.
 fn atomic_write(final_path: &Path, content: &str, allow_overwrite: bool) -> Result<()> {
@@ -464,7 +483,7 @@ fn atomic_write(final_path: &Path, content: &str, allow_overwrite: bool) -> Resu
     }
 
     let temp_path = final_path.with_extension("md.tmp");
-    std::fs::write(&temp_path, content)?;
+    write_temp(&temp_path, content)?;
     std::fs::rename(&temp_path, final_path)?;
     Ok(())
 }
@@ -599,8 +618,10 @@ pub fn create_note(
     );
     let full_content = format!("{}{}", frontmatter, body);
 
-    let rel_path = format!("{}/{}", placement_result.folder, filename);
-    let final_path = vault_path.join(&rel_path);
+    let target = confine::resolve_in_folder(vault_path, &placement_result.folder, &filename)?;
+    let folder = target.folder().to_string();
+    let rel_path = target.rel;
+    let final_path = target.path;
 
     // Check for existing file before doing expensive work
     if final_path.exists() {
@@ -621,7 +642,7 @@ pub fn create_note(
         std::fs::create_dir_all(parent)?;
     }
     let temp_path = final_path.with_extension("md.tmp");
-    std::fs::write(&temp_path, &full_content)?;
+    write_temp(&temp_path, &full_content)?;
 
     // Step 7: BEGIN IMMEDIATE transaction
     store.begin_transaction()?;
@@ -676,7 +697,6 @@ pub fn create_note(
 
             // Incrementally update folder centroid with new note's mean vector
             {
-                let folder = &placement_result.folder;
                 let new_vecs: Vec<&[f32]> =
                     chunk_data.iter().map(|(_, _, v, _)| v.as_slice()).collect();
                 if !new_vecs.is_empty() {
@@ -691,7 +711,7 @@ pub fn create_note(
                     for val in &mut mean_vec {
                         *val /= n;
                     }
-                    let _ = store.adjust_folder_centroid(folder, &mean_vec, true);
+                    let _ = store.adjust_folder_centroid(&folder, &mean_vec, true);
                 }
             }
         }
@@ -709,7 +729,7 @@ pub fn create_note(
         tags: resolved_tags,
         links_added,
         links_suggested,
-        folder: placement_result.folder,
+        folder,
         confidence: placement_result.confidence,
         strategy: strategy_name,
     })
@@ -727,7 +747,7 @@ pub fn append_to_note(
         .resolve_file(&input.file)?
         .ok_or_else(|| anyhow::anyhow!("file not found: {}", input.file))?;
 
-    let full_path = vault_path.join(&file_record.path);
+    let full_path = confine::stored_note_path(vault_path, &file_record.path)?;
 
     // Step 2: Mtime conflict check
     let disk_mtime = file_mtime(&full_path)?;
@@ -755,7 +775,7 @@ pub fn append_to_note(
 
     // Write to temp file
     let temp_path = full_path.with_extension("md.tmp");
-    std::fs::write(&temp_path, &new_content)?;
+    write_temp(&temp_path, &new_content)?;
 
     // Step 5: Transaction — delete old data, re-insert
     store.begin_transaction()?;
@@ -849,7 +869,7 @@ pub fn update_metadata(
         .resolve_file(&input.file)?
         .ok_or_else(|| anyhow::anyhow!("file not found: {}", input.file))?;
 
-    let full_path = vault_path.join(&file_record.path);
+    let full_path = confine::stored_note_path(vault_path, &file_record.path)?;
 
     // Step 2: Mtime conflict check
     let disk_mtime = file_mtime(&full_path)?;
@@ -940,7 +960,7 @@ pub fn edit_note(
         .resolve_file(&input.file)?
         .ok_or_else(|| anyhow::anyhow!("file not found: {}", input.file))?;
 
-    let full_path = vault_path.join(&file_record.path);
+    let full_path = confine::stored_note_path(vault_path, &file_record.path)?;
 
     // Step 2: Read current content from disk
     let content = std::fs::read_to_string(&full_path)?;
@@ -1024,7 +1044,7 @@ pub fn rewrite_note(store: &Store, vault_path: &Path, input: &RewriteInput) -> R
         .resolve_file(&input.file)?
         .ok_or_else(|| anyhow::anyhow!("file not found: {}", input.file))?;
 
-    let full_path = vault_path.join(&file_record.path);
+    let full_path = confine::stored_note_path(vault_path, &file_record.path)?;
 
     // Step 2: Read current content from disk
     let existing_content = std::fs::read_to_string(&full_path)?;
@@ -1073,7 +1093,7 @@ pub fn edit_frontmatter(
         .resolve_file(&input.file)?
         .ok_or_else(|| anyhow::anyhow!("file not found: {}", input.file))?;
 
-    let full_path = vault_path.join(&file_record.path);
+    let full_path = confine::stored_note_path(vault_path, &file_record.path)?;
 
     // Step 2: Read content from disk
     let content = std::fs::read_to_string(&full_path)?;
@@ -1225,14 +1245,16 @@ pub fn move_note(
         .resolve_file(file)?
         .ok_or_else(|| anyhow::anyhow!("file not found: {}", file))?;
 
-    let old_path = vault_path.join(&file_record.path);
+    let old_path = confine::stored_note_path(vault_path, &file_record.path)?;
     let basename = file_record
         .path
         .rsplit('/')
         .next()
         .unwrap_or(&file_record.path);
-    let new_rel_path = format!("{}/{}", new_folder, basename);
-    let new_full_path = vault_path.join(&new_rel_path);
+    let target = confine::resolve_in_folder(vault_path, new_folder, basename)?;
+    let folder = target.folder().to_string();
+    let new_rel_path = target.rel;
+    let new_full_path = target.path;
 
     if new_full_path.exists() {
         bail!("target path already exists: {}", new_full_path.display());
@@ -1294,7 +1316,7 @@ pub fn move_note(
         tags: file_record.tags,
         links_added: vec![],
         links_suggested: vec![],
-        folder: new_folder.to_string(),
+        folder,
         confidence: 1.0,
         strategy: "Move".to_string(),
     })
@@ -1328,7 +1350,7 @@ pub fn delete_note(
         .resolve_file(file)?
         .ok_or_else(|| anyhow::anyhow!("file not found: {}", file))?;
 
-    let old_path = vault_path.join(&file_record.path);
+    let old_path = confine::stored_note_path(vault_path, &file_record.path)?;
 
     match mode {
         DeleteMode::Soft => {
@@ -1338,12 +1360,13 @@ pub fn delete_note(
                 .ok_or_else(|| {
                     anyhow::anyhow!("cannot determine filename for: {}", file_record.path)
                 })?;
-            let new_rel_path = format!(
-                "{}/{}",
-                archive_folder.trim_end_matches('/'),
-                basename.to_string_lossy()
-            );
-            let new_full_path = vault_path.join(&new_rel_path);
+            let target = confine::resolve_in_folder(
+                vault_path,
+                archive_folder,
+                &basename.to_string_lossy(),
+            )?;
+            let new_rel_path = target.rel;
+            let new_full_path = target.path;
 
             // Ensure target directory exists
             if let Some(parent) = new_full_path.parent() {
@@ -1407,9 +1430,10 @@ pub fn archive_note(
         bail!("note is already archived: {}", file_record.path);
     }
 
-    let old_path = vault_path.join(&file_record.path);
-    let new_rel_path = format!("{}/{}", archive_folder, file_record.path);
-    let new_full_path = vault_path.join(&new_rel_path);
+    let old_path = confine::stored_note_path(vault_path, &file_record.path)?;
+    let target = confine::resolve_in_folder(vault_path, archive_folder, &file_record.path)?;
+    let new_rel_path = target.rel;
+    let new_full_path = target.path;
 
     // Read content and inject archive frontmatter
     let content = std::fs::read_to_string(&old_path)?;
@@ -1479,7 +1503,7 @@ pub fn unarchive_note(
 ) -> Result<WriteResult> {
     // Resolve — the file may not be in the index (archived notes are excluded).
     // Try resolving by direct path on disk.
-    let archive_path = vault_path.join(file);
+    let archive_path = confine::resolve_note(vault_path, file)?.path;
     if !archive_path.exists() {
         bail!("archived note not found: {}", file);
     }
@@ -1488,7 +1512,7 @@ pub fn unarchive_note(
     let (fm_str, body) = split_frontmatter(&content);
 
     // Extract archived_from from frontmatter
-    let original_path = fm_str
+    let archived_from = fm_str
         .lines()
         .find(|l| l.starts_with("archived_from:"))
         .and_then(|l| l.strip_prefix("archived_from:"))
@@ -1497,7 +1521,11 @@ pub fn unarchive_note(
             anyhow::anyhow!("no archived_from in frontmatter — cannot determine original location")
         })?;
 
-    let restore_full_path = vault_path.join(&original_path);
+    // The frontmatter is note content, so it is no more trusted than a caller's path.
+    let target = confine::resolve_note(vault_path, &archived_from)
+        .context("invalid archived_from in frontmatter")?;
+    let original_path = target.rel;
+    let restore_full_path = target.path;
 
     if restore_full_path.exists() {
         bail!(
@@ -1607,15 +1635,22 @@ pub fn unarchive_note(
 
 // ── Index integrity ─────────────────────────────────────────────
 
-/// Verify that all indexed files still exist on disk.
-/// Removes orphan DB entries for files that no longer exist.
+/// Verify that all indexed files still exist on disk, inside the vault.
+/// Removes orphan DB entries for files that no longer exist, and entries whose path is
+/// not a note in the vault. The files those entries point at are not touched.
 /// Returns the number of orphan entries cleaned up.
 pub fn verify_index_integrity(store: &Store, vault_path: &Path) -> Result<usize> {
     let all_files = store.get_all_files()?;
     let mut orphans = 0;
     for file in &all_files {
-        let full_path = vault_path.join(&file.path);
-        if !full_path.exists() {
+        let present = match confine::stored_note_path(vault_path, &file.path) {
+            Ok(full_path) => full_path.exists(),
+            Err(e) => {
+                tracing::warn!(path = %file.path, error = %format!("{e:#}"), "dropping index entry");
+                false
+            }
+        };
+        if !present {
             // Clean up orphan: vectors, FTS, edges, file record
             let vids = store.get_vector_ids_for_file(file.id)?;
             for vid in &vids {

@@ -236,7 +236,9 @@ fn try_semantic_placement(
     store: &Store,
     embedder: &mut impl EmbedModel,
 ) -> Result<Option<PlacementResult>> {
-    let centroids = store.get_folder_centroids()?;
+    let mut centroids = store.get_folder_centroids()?;
+    // Older versions could record a centroid for a folder outside the vault.
+    centroids.retain(|(folder, _)| crate::confine::is_relative_folder(folder));
     if centroids.is_empty() {
         return Ok(None);
     }

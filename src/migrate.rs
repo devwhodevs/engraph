@@ -292,12 +292,13 @@ pub fn generate_preview(
         - 30 * 86400;
 
     for file in &all_files {
-        let full_path = vault_path.join(&file.path);
-        let content = match std::fs::read_to_string(&full_path) {
+        let content = match crate::confine::stored_note_path(vault_path, &file.path)
+            .and_then(|full_path| Ok(std::fs::read_to_string(full_path)?))
+        {
             Ok(c) => c,
             Err(_) => {
                 skipped += 1;
-                continue; // skip unreadable files
+                continue; // skip unreadable files and paths outside the vault
             }
         };
 

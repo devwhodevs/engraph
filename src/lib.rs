@@ -1,5 +1,8 @@
 pub mod chunker;
 pub mod config;
+pub mod confine;
+#[cfg(test)]
+mod confinement_tests;
 pub mod context;
 pub mod docid;
 pub mod fts;

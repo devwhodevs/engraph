@@ -1015,12 +1015,18 @@ async fn handle_reindex_file(
     Json(body): Json<ReindexFileBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     authorize(&headers, &state, true)?;
+    if state.read_only {
+        return Err(ApiError::forbidden(
+            "Write operations disabled in read-only mode",
+        ));
+    }
     let store = state.store.lock().await;
     let mut embedder = state.embedder.lock().await;
-    let full_path = state.vault_path.join(&body.file);
+    let note = crate::confine::resolve_note(&state.vault_path, &body.file)
+        .map_err(|e| ApiError::bad_request(&format!("{e:#}")))?;
 
-    let content = std::fs::read_to_string(&full_path)
-        .map_err(|e| ApiError::internal(&format!("Cannot read file {}: {e}", body.file)))?;
+    let content = std::fs::read_to_string(&note.path)
+        .map_err(|e| ApiError::internal(&format!("Cannot read file {}: {e}", note.rel)))?;
 
     let content_hash = {
         use sha2::{Digest, Sha256};
@@ -1032,7 +1038,7 @@ async fn handle_reindex_file(
     let config = crate::config::Config::load().unwrap_or_default();
 
     let result = crate::indexer::index_file(
-        &body.file,
+        &note.rel,
         &content,
         &content_hash,
         &store,
@@ -1049,7 +1055,7 @@ async fn handle_reindex_file(
         .map_err(|e| ApiError::internal(&format!("{e:#}")))?;
 
     Ok(Json(serde_json::json!({
-        "file": body.file,
+        "file": note.rel,
         "chunks": result.total_chunks,
         "docid": result.docid,
     })))
@@ -1505,5 +1511,62 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+}
+
+#[cfg(test)]
+mod confinement_tests {
+    use super::*;
+    use crate::llm::MockLlm;
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    fn state(vault: &std::path::Path, read_only: bool) -> ApiState {
+        ApiState {
+            store: Arc::new(Mutex::new(Store::open_memory().unwrap())),
+            embedder: Arc::new(Mutex::new(Box::new(MockLlm::new(256)))),
+            vault_path: Arc::new(vault.to_path_buf()),
+            profile: Arc::new(None),
+            orchestrator: None,
+            reranker: None,
+            http_config: Arc::new(Default::default()),
+            no_auth: true,
+            recent_writes: Default::default(),
+            rate_limiter: Arc::new(RateLimiter::new(0)),
+            read_only,
+        }
+    }
+
+    async fn reindex(state: &ApiState, file: &str) -> StatusCode {
+        let body = serde_json::json!({ "file": file }).to_string();
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/reindex-file")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let app = build_router(state.clone());
+        app.oneshot(request).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn reindex_file_is_confined_to_the_vault() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::write(vault.join("a.md"), "# A\n").unwrap();
+        std::fs::write(tmp.path().join("canary.md"), "canary").unwrap();
+        let absolute = tmp.path().join("canary.md").to_str().unwrap().to_string();
+
+        let writable = state(&vault, false);
+        for file in ["../canary.md", &absolute] {
+            assert_eq!(reindex(&writable, file).await, StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(reindex(&writable, "a.md").await, StatusCode::OK);
+        let files = writable.store.lock().await.get_all_files().unwrap();
+        assert_eq!(files.len(), 1);
+
+        let read_only = state(&vault, true);
+        assert_eq!(reindex(&read_only, "a.md").await, StatusCode::FORBIDDEN);
     }
 }

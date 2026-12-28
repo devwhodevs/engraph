@@ -168,6 +168,12 @@ fn find_person_by_search(
     Ok(None)
 }
 
+/// Read a note whose path came from the store, refusing paths outside the vault.
+fn read_stored_note(vault_path: &Path, stored: &str) -> Result<String> {
+    let full_path = crate::confine::stored_note_path(vault_path, stored)?;
+    Ok(std::fs::read_to_string(full_path)?)
+}
+
 /// Split content into (frontmatter YAML, body) parts.
 fn split_frontmatter(content: &str) -> (String, String) {
     let trimmed = content.trim_start();
@@ -197,7 +203,7 @@ pub fn context_read(params: &ContextParams, file_or_docid: &str) -> Result<NoteC
     let record = resolve_file(params, file_or_docid)?
         .ok_or_else(|| anyhow::anyhow!("File not found: {}", file_or_docid))?;
 
-    let full_path = params.vault_path.join(&record.path);
+    let full_path = crate::confine::stored_note_path(params.vault_path, &record.path)?;
     let (content, body, frontmatter) = match std::fs::read_to_string(&full_path) {
         Ok(c) => {
             let (fm, b) = split_frontmatter(&c);
@@ -389,19 +395,18 @@ fn get_mention_snippet(params: &ContextParams, file_id: i64, name: &str) -> Stri
     {
         return r.snippet.clone();
     }
-    if let Some(path) = params.store.get_file_path_by_id(file_id).ok().flatten() {
-        let full_path = params.vault_path.join(&path);
-        if let Ok(content) = std::fs::read_to_string(&full_path) {
-            let name_lower = name.to_lowercase();
-            for line in content.lines() {
-                if line.to_lowercase().contains(&name_lower) {
-                    let truncated: String = line.chars().take(200).collect();
-                    return if line.len() > 200 {
-                        format!("{}...", truncated)
-                    } else {
-                        truncated
-                    };
-                }
+    if let Some(path) = params.store.get_file_path_by_id(file_id).ok().flatten()
+        && let Ok(content) = read_stored_note(params.vault_path, &path)
+    {
+        let name_lower = name.to_lowercase();
+        for line in content.lines() {
+            if line.to_lowercase().contains(&name_lower) {
+                let truncated: String = line.chars().take(200).collect();
+                return if line.len() > 200 {
+                    format!("{}...", truncated)
+                } else {
+                    truncated
+                };
             }
         }
     }
@@ -430,8 +435,7 @@ pub fn read_section(
     let record = store
         .resolve_file(file)?
         .ok_or_else(|| anyhow::anyhow!("Not found: {file}"))?;
-    let path = vault_root.join(&record.path);
-    let content = std::fs::read_to_string(&path)?;
+    let content = read_stored_note(vault_root, &record.path)?;
     let section = crate::markdown::find_section(&content, heading)
         .ok_or_else(|| anyhow::anyhow!("Section not found: {heading}"))?;
     Ok(SectionResult {
@@ -501,8 +505,7 @@ pub fn context_project(params: &ContextParams, name: &str) -> Result<ProjectCont
     // Active tasks
     let mut active_tasks = Vec::new();
     let scan_tasks = |path: &str, tasks: &mut Vec<TaskItem>| {
-        let full = params.vault_path.join(path);
-        if let Ok(content) = std::fs::read_to_string(&full) {
+        if let Ok(content) = read_stored_note(params.vault_path, path) {
             for line in content.lines() {
                 let trimmed = line.trim();
                 if trimmed.starts_with("- [ ] ") {
@@ -566,7 +569,7 @@ pub fn context_project(params: &ContextParams, name: &str) -> Result<ProjectCont
         + child_notes
             .iter()
             .filter_map(|c| {
-                let full = params.vault_path.join(&c.path);
+                let full = crate::confine::stored_note_path(params.vault_path, &c.path).ok()?;
                 std::fs::metadata(&full).ok().map(|m| m.len() as usize)
             })
             .sum::<usize>()
@@ -640,8 +643,7 @@ pub fn context_topic_from_results(
         if used_chars >= budget {
             break;
         }
-        let full_path = params.vault_path.join(&r.file_path);
-        let content = std::fs::read_to_string(&full_path).unwrap_or_default();
+        let content = read_stored_note(params.vault_path, &r.file_path).unwrap_or_default();
         let (_, body) = split_frontmatter(&content);
 
         let available = budget.saturating_sub(used_chars + SECTION_OVERHEAD);
@@ -680,8 +682,7 @@ pub fn context_topic_from_results(
                 if included_files.contains(&nf.path) {
                     continue;
                 }
-                let full_path = params.vault_path.join(&nf.path);
-                let content = std::fs::read_to_string(&full_path).unwrap_or_default();
+                let content = read_stored_note(params.vault_path, &nf.path).unwrap_or_default();
                 let (_, body) = split_frontmatter(&content);
 
                 let available = budget.saturating_sub(used_chars + SECTION_OVERHEAD);

@@ -840,19 +840,28 @@ impl EngraphServer {
 
     #[tool(
         name = "reindex_file",
-        description = "Re-index a single file after external edits. Reads the file from disk, re-embeds its chunks, and updates the search index. Use when a file was modified outside engraph and you need the index to reflect current content."
+        description = "Re-index a single file after external edits. Reads the file from disk, re-embeds its chunks, and updates the search index. Use when a file was modified outside engraph and you need the index to reflect current content. Takes a .md path relative to the vault root."
     )]
     async fn reindex_file(
         &self,
         params: Parameters<ReindexFileParams>,
     ) -> Result<CallToolResult, McpError> {
+        if self.read_only {
+            return Err(read_only_err());
+        }
         let store = self.store.lock().await;
         let mut embedder = self.embedder.lock().await;
-        let rel_path = params.0.file;
-        let full_path = self.vault_path.join(&rel_path);
+        let note = crate::confine::resolve_note(&self.vault_path, &params.0.file).map_err(|e| {
+            McpError::new(
+                rmcp::model::ErrorCode::INVALID_PARAMS,
+                format!("{e:#}"),
+                None::<serde_json::Value>,
+            )
+        })?;
+        let rel_path = note.rel;
 
         // Read file content from disk
-        let content = std::fs::read_to_string(&full_path).map_err(|e| {
+        let content = std::fs::read_to_string(&note.path).map_err(|e| {
             McpError::new(
                 rmcp::model::ErrorCode::INVALID_PARAMS,
                 format!("Cannot read file {rel_path}: {e}"),
@@ -1215,6 +1224,109 @@ mod tests {
         assert!(
             result.is_err(),
             "unknown op variant should fail deserialization"
+        );
+    }
+}
+
+/// The attack from the vulnerability report, run against the MCP tool handlers.
+#[cfg(test)]
+mod confinement_tests {
+    use super::*;
+    use crate::llm::MockLlm;
+
+    fn server(vault: &Path, read_only: bool) -> EngraphServer {
+        EngraphServer {
+            store: Arc::new(Mutex::new(Store::open_memory().unwrap())),
+            embedder: Arc::new(Mutex::new(Box::new(MockLlm::new(256)))),
+            vault_path: Arc::new(vault.to_path_buf()),
+            profile: Arc::new(None),
+            tool_router: EngraphServer::tool_router(),
+            orchestrator: None,
+            reranker: None,
+            recent_writes: Default::default(),
+            read_only,
+        }
+    }
+
+    fn dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path().join("vault");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(vault.join("notes")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(vault.join("notes/a.md"), "# A\n\nbody\n").unwrap();
+        std::fs::write(outside.join("canary.txt"), "canary").unwrap();
+        std::fs::write(outside.join("canary.md"), "canary").unwrap();
+        (tmp, vault, outside)
+    }
+
+    fn reindex(file: &str) -> Parameters<ReindexFileParams> {
+        Parameters(ReindexFileParams { file: file.into() })
+    }
+
+    #[tokio::test]
+    async fn reindex_file_cannot_poison_the_store() {
+        let (_tmp, vault, outside) = dirs();
+        let server = server(&vault, false);
+        for name in ["canary.txt", "canary.md"] {
+            let absolute = outside.join(name).to_str().unwrap().to_string();
+            for file in [absolute, format!("../outside/{name}")] {
+                assert!(server.reindex_file(reindex(&file)).await.is_err(), "{file}");
+
+                // The follow-up calls of the reported chain find nothing to act on.
+                let read = server.read(Parameters(ReadParams { file: file.clone() }));
+                assert!(read.await.is_err());
+                let rewrite = server.rewrite(Parameters(RewriteParams {
+                    file: file.clone(),
+                    content: "overwritten".into(),
+                    preserve_frontmatter: Some(false),
+                }));
+                assert!(rewrite.await.is_err());
+                let delete = server.delete(Parameters(DeleteParams {
+                    file,
+                    mode: Some("hard".into()),
+                }));
+                assert!(delete.await.is_err());
+            }
+            let content = std::fs::read_to_string(outside.join(name)).unwrap();
+            assert_eq!(content, "canary");
+        }
+        assert!(
+            server
+                .store
+                .lock()
+                .await
+                .get_all_files()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn reindex_file_still_indexes_vault_notes() {
+        let (_tmp, vault, _) = dirs();
+        let server = server(&vault, false);
+        server.reindex_file(reindex("notes/a.md")).await.unwrap();
+        server.reindex_file(reindex("./notes/a.md")).await.unwrap();
+        let files = server.store.lock().await.get_all_files().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "notes/a.md");
+    }
+
+    #[tokio::test]
+    async fn reindex_file_is_disabled_in_read_only_mode() {
+        let (_tmp, vault, _) = dirs();
+        let server = server(&vault, true);
+        let err = server.reindex_file(reindex("notes/a.md")).await;
+        assert!(err.unwrap_err().message.contains("read-only"));
+        assert!(
+            server
+                .store
+                .lock()
+                .await
+                .get_all_files()
+                .unwrap()
+                .is_empty()
         );
     }
 }

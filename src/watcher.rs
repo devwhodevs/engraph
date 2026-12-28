@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
 use crate::config::Config;
+use crate::confine;
 use crate::indexer;
 use crate::llm::EmbedModel;
 use crate::placement;
@@ -486,6 +487,18 @@ pub async fn run_consumer(
                         .to_string_lossy()
                         .to_string();
 
+                    // The new location can be outside the vault when it is reached
+                    // through a symlinked folder. Drop the entry then, and leave the
+                    // file alone.
+                    if let Err(e) = confine::resolve_note(&vault_path, &new_rel) {
+                        tracing::warn!(from = %old_rel, to = %new_rel, error = %format!("{e:#}"), "note moved out of the vault");
+                        let store_guard = store.lock().await;
+                        if let Err(e) = indexer::remove_file(&old_rel, &store_guard) {
+                            tracing::warn!(path = %old_rel, error = %e, "failed to remove moved file");
+                        }
+                        continue;
+                    }
+
                     // Phase 1: Store operations under lock
                     let needs_frontmatter_strip = {
                         let store_guard = store.lock().await;
@@ -603,8 +616,8 @@ pub async fn run_consumer(
                     // The write triggers a Changed event that gets re-indexed anyway.
                     if let Some(stripped) = needs_frontmatter_strip {
                         let tmp = to.with_extension("md.tmp");
-                        if let Err(e) =
-                            std::fs::write(&tmp, &stripped).and_then(|_| std::fs::rename(&tmp, to))
+                        if let Err(e) = crate::writer::write_temp(&tmp, &stripped)
+                            .and_then(|_| std::fs::rename(&tmp, to))
                         {
                             tracing::warn!(error = %e, "failed to strip placement frontmatter");
                             let _ = std::fs::remove_file(&tmp);
@@ -664,8 +677,9 @@ pub async fn run_consumer(
                 }
 
                 if let Ok(Some(file)) = store_guard.get_file_by_id(*file_id) {
-                    let content =
-                        std::fs::read_to_string(vault_path.join(&file.path)).unwrap_or_default();
+                    let content = confine::stored_note_path(&vault_path, &file.path)
+                        .and_then(|p| Ok(std::fs::read_to_string(p)?))
+                        .unwrap_or_default();
                     if let Err(e) = indexer::build_edges_for_file(&store_guard, *file_id, &content)
                     {
                         tracing::warn!(
