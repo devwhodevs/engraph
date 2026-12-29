@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.7.4 — Security release (2026-12-29)
 
 ### Security
 - **`setup` with mode `apply` is refused in `--read-only` mode.** It could still change the saved identity and vault profile and start a re-index. Mode `detect` works as before. Reported by [Mickey Moore](https://github.com/mickeywmoore).
