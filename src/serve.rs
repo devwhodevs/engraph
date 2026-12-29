@@ -929,6 +929,9 @@ impl EngraphServer {
                 to_json_result(&result)
             }
             "apply" => {
+                if self.read_only {
+                    return Err(read_only_err());
+                }
                 let mut config = crate::config::Config::load().unwrap_or_default();
                 let data_dir = crate::config::Config::data_dir().map_err(|e| mcp_err(&e))?;
                 let flags = crate::onboarding::ApplyFlags {
@@ -1328,5 +1331,19 @@ mod confinement_tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn setup_apply_is_disabled_in_read_only_mode() {
+        let (_tmp, vault, _) = dirs();
+        let server = server(&vault, true);
+        let params = SetupParams {
+            mode: "apply".into(),
+            name: Some("Mallory".into()),
+            role: None,
+            purpose: None,
+        };
+        let err = server.setup(Parameters(params)).await.unwrap_err();
+        assert!(err.message.contains("read-only"), "{}", err.message);
     }
 }

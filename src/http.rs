@@ -1090,6 +1090,11 @@ async fn handle_setup(
             Ok(Json(result))
         }
         "apply" => {
+            if state.read_only {
+                return Err(ApiError::forbidden(
+                    "Write operations disabled in read-only mode",
+                ));
+            }
             let mut config = crate::config::Config::load().unwrap_or_default();
             let data_dir = crate::config::Config::data_dir()
                 .map_err(|e| ApiError::internal(&format!("{e:#}")))?;
@@ -1568,5 +1573,19 @@ mod confinement_tests {
 
         let read_only = state(&vault, true);
         assert_eq!(reindex(&read_only, "a.md").await, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn setup_apply_is_disabled_in_read_only_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/setup")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"mode":"apply","name":"Mallory"}"#))
+            .unwrap();
+        let app = build_router(state(tmp.path(), true));
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 }

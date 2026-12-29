@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Security
+- **`setup` with mode `apply` is refused in `--read-only` mode.** It could still change the saved identity and vault profile and start a re-index. Mode `detect` works as before. Reported by [Mickey Moore](https://github.com/mickeywmoore).
+
 ## v1.7.3 — Security release (2026-12-28)
 
 **Update if you use `engraph serve`.** All earlier versions that have the affected tools are vulnerable.
